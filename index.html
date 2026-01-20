@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Renpho Reader Final</title>
+    <style>
+        body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #fff; text-align: center; padding: 20px; color: #333; }
+        .card { background: #f0f4f8; border: 1px solid #cce5ff; border-radius: 12px; padding: 20px; margin: 20px auto; max-width: 400px; }
+        h1 { font-size: 20px; color: #444; }
+        #weight-display { font-size: 50px; font-weight: bold; color: #007bff; margin: 30px 0; min-height: 60px; line-height: 1.2;}
+        .sub-text { font-size: 14px; color: #666; font-weight: normal;}
+        button { background-color: #007bff; color: white; border: none; padding: 16px; font-size: 18px; border-radius: 12px; cursor: pointer; width: 100%; margin-bottom: 10px; font-weight: bold; box-shadow: 0 4px 0 #0056b3; transition: all 0.2s;}
+        button:active { transform: translateY(4px); box-shadow: none; }
+        button.disconnect { background-color: #6c757d; box-shadow: 0 4px 0 #545b62; }
+        #log { text-align: left; background: #222; color: #0f0; padding: 10px; border-radius: 8px; height: 200px; overflow-y: scroll; font-family: monospace; font-size: 10px; margin-top: 20px; }
+    </style>
+</head>
+<body>
+
+    <h1>Renpho Weight Reader</h1>
+    
+    <div class="card">
+        <div id="status">未接続</div>
+        <div id="weight-display">-- <span class="sub-text">kg</span></div>
+        <button id="connectBtn" onclick="connectToScale()">計測スタート</button>
+        <button id="disconnectBtn" onclick="disconnectFromScale()" class="disconnect" style="display:none;">切断する</button>
+    </div>
+
+    <h3>開発者用ログ (Data Log)</h3>
+    <div id="log"></div>
+
+    <script>
+        let bluetoothDevice;
+        let dataCharacteristic;
+
+        // RENPHOの標準的なUUID定義 (ここを狙い撃ちします)
+        const RENPHO_SERVICE_UUID = '0000ffe0-0000-1000-8000-00805f9b34fb';
+        const RENPHO_CHAR_UUID    = '0000ffe1-0000-1000-8000-00805f9b34fb';
+
+        function log(message) {
+            const logDiv = document.getElementById('log');
+            const time = new Date().toLocaleTimeString();
+            logDiv.innerHTML += `[${time}] ${message}\n`;
+            logDiv.scrollTop = logDiv.scrollHeight;
+        }
+
+        function updateStatus(msg) {
+            document.getElementById('status').innerText = msg;
+        }
+
+        async function connectToScale() {
+            try {
+                log('スキャン開始: Renphoサービス(FFE0)を検索中...');
+                updateStatus('デバイスを選択してください...');
+                
+                // 本命のサービス(FFE0)を持っているデバイスだけを表示するフィルタ
+                bluetoothDevice = await navigator.bluetooth.requestDevice({
+                    filters: [{ services: [RENPHO_SERVICE_UUID] }],
+                    optionalServices: [RENPHO_SERVICE_UUID] 
+                });
+
+                bluetoothDevice.addEventListener('gattserverdisconnected', onDisconnected);
+                
+                log(`デバイス選択: ${bluetoothDevice.name}`);
+                updateStatus('接続中...');
+
+                const server = await bluetoothDevice.gatt.connect();
+                log('サーバー接続成功');
+
+                // サービス取得
+                log('Service(FFE0)へアクセス中...');
+                const service = await server.getPrimaryService(RENPHO_SERVICE_UUID);
+                
+                // キャラクタリスティック取得
+                log('Char(FFE1)へアクセス中...');
+                dataCharacteristic = await service.getCharacteristic(RENPHO_CHAR_UUID);
+
+                // 通知をONにする
+                log('データ通知(Start Notify)を要求...');
+                await dataCharacteristic.startNotifications();
+                dataCharacteristic.addEventListener('characteristicvaluechanged', handleDataChange);
+                
+                updateStatus('準備完了！\n体重計に乗ってください');
+                document.getElementById('connectBtn').style.display = 'none';
+                document.getElementById('disconnectBtn').style.display = 'block';
+                log('★ 待機中: 体重計に乗るとデータが表示されます');
+
+            } catch (error) {
+                log(`エラー: ${error.message}`);
+                // フィルタで見つからない場合のヒント
+                if(error.message.includes('User cancelled') || error.message.includes('No device')) {
+                   updateStatus('キャンセルまたは見つかりません');
+                } else {
+                   updateStatus(`エラー: ${error.message}`);
+                }
+            }
+        }
+
+        function handleDataChange(event) {
+            const value = event.target.value;
+            
+            // 1. 生データをHEX文字列に変換（ログ用）
+            let hexArr = [];
+            for (let i = 0; i < value.byteLength; i++) {
+                let byte = value.getUint8(i).toString(16).toUpperCase();
+                if (byte.length < 2) byte = '0' + byte;
+                hexArr.push(byte);
+            }
+            const hexString = hexArr.join(' ');
+            log(`RX: ${hexString}`);
+
+            // 2. データ解析 (Renpho標準フォーマットの試行)
+            // 多くのRenphoは [Header, Weight_H, Weight_L, ...] の順で来ます
+            // データ長が十分あるか確認
+            if (value.byteLength >= 4) {
+                
+                // パターンA: 2バイト目と3バイト目が体重データの場合 (Byte 2,3)
+                // Renphoの一般的なフォーマット: 0xCF(Head) ... WeightHigh WeightLow ...
+                // 例: 0xCF 0x00 0x18 0x24 ... -> 0x1824 = 6180 -> 61.80kg
+                
+                // ※バイトの位置はモデルにより微妙に違うため、
+                // ログに出たHEXを見て最終調整しますが、まずは代表的な位置を読みます。
+                
+                let weightRaw = 0;
+                let weightKg = 0;
+
+                // 多くのモデルのパターン (Byte 2 & 3)
+                const val1 = value.getUint8(2);
+                const val2 = value.getUint8(3);
+                weightRaw = (val1 << 8) | val2; 
+                
+                // 異常値の場合は位置をずらしてみる (Byte 1 & 2)
+                if (weightRaw > 20000 || weightRaw === 0) { 
+                     const v1 = value.getUint8(1);
+                     const v2 = value.getUint8(2);
+                     weightRaw = (v1 << 8) | v2;
+                }
+
+                // 単位変換 (通常は 0.01kg 単位 または 0.05kg単位)
+                // Renphoは多くの場合、生データを100で割るとkgになります
+                weightKg = weightRaw / 100;
+
+                // 画面更新 (0kgより大きい場合のみ更新)
+                if (weightKg > 0 && weightKg < 200) {
+                    document.getElementById('weight-display').innerHTML = 
+                        `${weightKg.toFixed(2)} <span class="sub-text">kg</span>`;
+                }
+            }
+        }
+
+        function onDisconnected(event) {
+            log('切断されました');
+            updateStatus('未接続');
+            resetUI();
+        }
+
+        function disconnectFromScale() {
+            if (bluetoothDevice && bluetoothDevice.gatt.connected) {
+                bluetoothDevice.gatt.disconnect();
+            }
+            resetUI();
+        }
+
+        function resetUI() {
+            document.getElementById('connectBtn').style.display = 'block';
+            document.getElementById('disconnectBtn').style.display = 'none';
+            document.getElementById('weight-display').innerHTML = '-- <span class="sub-text">kg</span>';
+        }
+    </script>
+</body>
+</html>
